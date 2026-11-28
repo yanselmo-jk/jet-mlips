@@ -1,0 +1,32 @@
+--- a/src/KOKKOS/mliap_data_kokkos.cpp
++++ b/src/KOKKOS/mliap_data_kokkos.cpp
+@@ -269,20 +269,23 @@
+   modified(execution_space, NUMNEIGHS_MASK);
+ 
+   if (nneigh_max < npairs) {
++    // jet-mlips: pair-array headroom. A liquid keeps reaching new pair-count maxima, and growing to exactly npairs
++    // re-made these DualViews at each of them (host mirrors: 44 bytes per pair, page-faulted in again every time)
++    const int ncap = (int) MIN((bigint) npairs + npairs / 10, (bigint) MAXSMALLINT);
+     memoryKK->destroy_kokkos(k_jatoms,jatoms);
+-    memoryKK->create_kokkos(k_jatoms, jatoms, npairs, "mliap_data:jatoms");
++    memoryKK->create_kokkos(k_jatoms, jatoms, ncap, "mliap_data:jatoms");
+     memoryKK->destroy_kokkos(k_pair_i,pair_i);
+-    memoryKK->create_kokkos(k_pair_i, pair_i, npairs, "mliap_data:pair_i");
++    memoryKK->create_kokkos(k_pair_i, pair_i, ncap, "mliap_data:pair_i");
+     memoryKK->destroy_kokkos(k_jelems,jelems);
+-    memoryKK->create_kokkos(k_jelems, jelems, npairs, "mliap_data:jelems");
++    memoryKK->create_kokkos(k_jelems, jelems, ncap, "mliap_data:jelems");
+     memoryKK->destroy_kokkos(k_rij,rij);
+-    memoryKK->create_kokkos(k_rij, rij, npairs, 3, "mliap_data:rij");
++    memoryKK->create_kokkos(k_rij, rij, ncap, 3, "mliap_data:rij");
+ 
+     if (gradgradflag == 0){
+       memoryKK->destroy_kokkos(k_graddesc,graddesc);
+-      memoryKK->create_kokkos(k_graddesc, graddesc, npairs, ndescriptors,3, "mliap_data:graddesc");
++      memoryKK->create_kokkos(k_graddesc, graddesc, ncap, ndescriptors,3, "mliap_data:graddesc");
+     }
+-    nneigh_max = npairs;
++    nneigh_max = ncap;
+    }
+ }
+ 

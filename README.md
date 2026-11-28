@@ -249,6 +249,11 @@ If you use JET-MLIPs, please cite: [arXiv:2611.31865](https://arxiv.org/abs/2611
 
 ## Changes
 
+v0.5.2
+
+- LAMMPS ML-IAP: pair arrays grow with headroom, so a liquid no longer pays a host reallocation on many steps (mean step up to 3.5x faster, NequIP-OAM-S on 257,040 atoms).
+- D3: B2-PLYP with BJ damping uses s6 = 0.64 (it used 1.0).
+
 v0.5.1
 
 - Skip connections (self-connection, per-element linears) as single CUDA ops.

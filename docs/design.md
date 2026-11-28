@@ -66,7 +66,7 @@ Swaps `IntegratedConv` (v1) and `FullConv` (V2, with `ir_mul <-> mul_ir` block t
 
 | option | patch added | pair styles |
 |---|---|---|
-| (always) | ML-IAP Kokkos: host comm fix, neighbour data, virial reduction (`lammps/*.patch`) | `jet/mliap` (= `mliap unified <file> 0`, KOKKOS only; MACE, NequIP, Nequix, EquFlash, SevenNet ML-IAP) |
+| (always) | ML-IAP Kokkos: host comm fix, neighbour data, virial reduction, pair-array headroom (`lammps/*.patch`) | `jet/mliap` (= `mliap unified <file> 0`, KOKKOS only; MACE, NequIP, Nequix, EquFlash, SevenNet ML-IAP) |
 | `D3=1` (default) | `jet_d3/` (GPU D3, also `custom s6 s8 a1 a2` BJ parameters) | `jet/d3`, `jet/d3/kk` (under `-sf kk`) |
 | `SEVENN=1` | `sevenn patch_lammps --jet` (needs `sevenn` + `jet_mlip` in the env; own source tree) | `jet/e3gnn`, `jet/e3gnn/parallel` (= `e3gnn`, `e3gnn/parallel`) |
 
@@ -77,6 +77,10 @@ env: conda-forge `openmpi`; `conda activate equflash; bash lammps/build_lammps.s
 `jet/mliap`: run with `-k on g 1 -sf kk -pk kokkos newton on neigh half`. On one GPU every family (MACE, NequIP,
 Nequix, EquFlash v1, SevenNet ML-IAP) runs one shared CUDA-graph path ([jet_mlip/mliap.py](../jet_mlip/mliap.py): ghosts folded onto their
 owners, padded edges masked out of the convolution, one capture per size bucket, then replay; the pair-list graph is replayed only when LAMMPS hands over another pair list, another neighbour build `nbuild`, or other local elements such as under `fix atom/swap`). EquFlash V2 runs eager.
+The pair arrays LAMMPS hands to ML-IAP grow with 10 % headroom ([lammps/lammps_mliap_kokkos_headroom.patch](../lammps/lammps_mliap_kokkos_headroom.patch)):
+upstream reallocates them, host side included, each time the pair count reaches a new maximum, which in a liquid
+happens on many steps (MACE-OFF23 medium, 257,040 atoms of EC/EMC: 84 of 300 steps, about 260 ms each; mean step
+268 -> 193 ms on H200). The official LAMMPS has the same cost.
 Print a thermo quantity that needs the model (`thermo_style custom step pe temp`).
 
 Several GPUs (`mpirun -np N lmp -k on g N ...`, add `gpu/aware off` to `-pk kokkos` with a non-CUDA-aware MPI):

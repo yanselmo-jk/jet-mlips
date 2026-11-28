@@ -67,6 +67,9 @@ grep -q "mliap-accel: virial reduce" src/KOKKOS/mliap_unified_kokkos.cpp || git 
 # ML-IAP data: `nbuild` (neighbour-list builds so far) for the model, which then probes the ghost owners once per build
 # instead of once per pair list, and no zero fill of elems before the loop that writes it (Si 512 atoms, H200: -0.1 ms/step)
 grep -q "jet-mlips: neighbour-list builds" src/KOKKOS/mliap_data_kokkos.h || git apply -C1 "$HERE/lammps_mliap_kokkos_nbuild.patch"
+# ML-IAP pair arrays grow with 10 % headroom instead of to the exact pair count: a liquid reaches a new pair-count maximum
+# again and again, and each one re-made the arrays (EC/EMC 257,040 atoms, H200: +259 ms on 84 of 300 steps)
+grep -q "jet-mlips: pair-array headroom" src/KOKKOS/mliap_data_kokkos.cpp || git apply -C1 "$HERE/lammps_mliap_kokkos_headroom.patch"
 # `pair_style jet/mliap <model.pt>` (= `mliap unified <model.pt> 0`), KOKKOS only: the JET ML-IAP models need Kokkos device data
 grep -q "PairJetMLIAPKokkos" src/KOKKOS/pair_mliap_kokkos.h || git apply -C1 "$HERE/lammps_mliap_kokkos_jet_style.patch"
 
