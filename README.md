@@ -12,6 +12,10 @@ JET-MLIPs now accelerates the whole model computation on the GPU: the convolutio
 | [Nequix](https://github.com/atomicarchitects/nequix) | nequix 0.4.5 (torch backend) | nequix-mp-1, nequix-oam-1                                                                                                       |
 | [EquFlash](https://github.com/SamsungDS/GGNN)        | GGNN (SamsungDS)             | EquFlash-OAM-30M (v1), EquFlashV2-OAM                                                                                           |
 
+![Step time and peak GPU memory vs system size, EC/EMC liquid, one H200](docs/img/bench_scaling.png)
+
+LAMMPS on one H200 (143 GB), EC/EMC liquid (9,520-atom box replicated, NVT 300 K): simulation speed (top, ns/day at a 0.5 fs step) and peak GPU memory (bottom) against system size; x marks out of memory at the next size, | the LunaTP atom-count limit. JET-MLIPs against each family's official path (SevenNet: cuEquivariance and LunaTP; MACE: cuEquivariance; NequIP and Nequix: OpenEquivariance; EquFlash: GGNN, out of memory at 9,520 atoms); measured 2026-11-28/29.
+
 How it works: [docs/design.md](docs/design.md).
 
 ## 1. Prerequisites
@@ -249,6 +253,11 @@ If you use JET-MLIPs, please cite: [arXiv:2611.31865](https://arxiv.org/abs/2611
 
 ## Changes
 
+v0.5.3
+
+- Minor bug fixes (deploy without a visible GPU, several MPI ranks, D3 on very large boxes); details in [docs/history.md](docs/history.md).
+- README: scaling figure (EC/EMC liquid, one H200, all five families).
+
 v0.5.2
 
 - LAMMPS ML-IAP: pair arrays grow with headroom, so a liquid no longer pays a host reallocation on many steps (mean step up to 3.5x faster, NequIP-OAM-S on 257,040 atoms).
@@ -269,6 +278,7 @@ v0.5.1
 - EquFlash V2 runs without the CUDA graph (slower than v1).
 - Not supported: MACE-OMOL, 7net-l3i5.
 - `jet/d3/kk` needs the default double-precision KOKKOS build with CUDA.
+- The patched SevenNet `e3gnn` (`jet/e3gnn`) needs a CUDA device; for CPU runs undo the patch (`python -m jet_mlip.patch_sevenn --reverse`).
 - Training is not supported. The SevenNet / MACE train-mode path (tp3 kernels) is built only with
   `JET_TRAIN=1` and is not maintained here.
 

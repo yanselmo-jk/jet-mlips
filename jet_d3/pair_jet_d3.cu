@@ -139,7 +139,7 @@ PairJetD3::~PairJetD3() {
 void PairJetD3::allocate() {
     int deviceCount = 0;
     if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0) {
-        error->all(FLERR, "pair_style d3: no CUDA device found");
+        error->one(FLERR, "pair_style d3: no CUDA device found");   // rank-local
     }
     allocated = 1;
     // own non-blocking stream: no implicit sync with the legacy stream 0 (torch streams of pair_e3gnn)
@@ -1070,8 +1070,8 @@ __global__ void k_d3_weights(
         wu[a] = static_cast<float>(2.0 * K3 * wd[a] * (d[a] - dbar));
     }
     for (int a = 0; a < 8; a++) {
-        w[i * D3_WSTRIDE + a] = (a < D3_MAXC) ? wn[a] : 0.0f;
-        w[i * D3_WSTRIDE + 8 + a] = (a < D3_MAXC) ? wu[a] : 0.0f;
+        w[static_cast<size_t>(i) * D3_WSTRIDE + a] = (a < D3_MAXC) ? wn[a] : 0.0f;
+        w[static_cast<size_t>(i) * D3_WSTRIDE + 8 + a] = (a < D3_MAXC) ? wu[a] : 0.0f;
     }
     for (int tj = 1; tj < tab.np1; tj++) {
         const float *c = tab.c6ref + (t * tab.np1 + tj) * D3_MAXC * D3_MAXC;
@@ -1083,7 +1083,7 @@ __global__ void k_d3_weights(
                 u[b] = fmaf(wu[a], c[a * D3_MAXC + b], u[b]);
             }
         }
-        float *o = vu + (i * tab.np1 + tj) * D3_VUSTRIDE;
+        float *o = vu + (static_cast<size_t>(i) * tab.np1 + tj) * D3_VUSTRIDE;   // size_t: n * np1 * 16 passes 2^31 for large n
         for (int b = 0; b < 8; b++) { o[b] = (b < D3_MAXC) ? v[b] : 0.0f; o[8 + b] = (b < D3_MAXC) ? u[b] : 0.0f; }
     }
 }
@@ -1134,7 +1134,7 @@ __global__ void __launch_bounds__(D3_BLOCK, 8) k_d3_forces(
         const float d[3] = { xj[0] - x[3*i], xj[1] - x[3*i+1], xj[2] - x[3*i+2] };
         const float s[3] = { sj[0] - frac[3*i], sj[1] - frac[3*i+1], sj[2] - frac[3*i+2] };
         if (ti != tcur) {
-            const float *vj_t = vu + (jj * tab.np1 + ti) * D3_VUSTRIDE;
+            const float *vj_t = vu + (static_cast<size_t>(jj) * tab.np1 + ti) * D3_VUSTRIDE;
             #pragma unroll
             for (int b = 0; b < D3_MAXC; b++) { vj[b] = vj_t[b]; uj[b] = vj_t[8 + b]; }
             if (DAMP == 1) {
@@ -1154,7 +1154,7 @@ __global__ void __launch_bounds__(D3_BLOCK, 8) k_d3_forces(
         }
 
         // C6, dC6/dCN_i and dC6/dCN_j from the factorised reference weights
-        const float *wi = w + i * D3_WSTRIDE;
+        const float *wi = w + static_cast<size_t>(i) * D3_WSTRIDE;
         float c6 = 0.0f, dc6 = 0.0f, dc6j = 0.0f;
         #pragma unroll
         for (int b = 0; b < D3_MAXC; b++) {
@@ -1429,7 +1429,8 @@ void PairJetD3::build_tiles(const D3Cell &cell, int nib, const int *d_ib, const 
 static int tile_stride(long long ntl) {
     if (ntl < 64) { return 1; }
     long long s = 17;
-    while (std::gcd(s, ntl) != 1) { s += 2; }
+    const auto gcd = [](long long a, long long b) { while (b) { const long long t = a % b; a = b; b = t; } return a; };   // std::gcd needs C++17
+    while (gcd(s, ntl) != 1) { s += 2; }
     return static_cast<int>(s);
 }
 
@@ -1465,7 +1466,7 @@ void PairJetD3::reallocate_arrays(int n) {
     CHECK_CUDA(cudaMallocHost(&h_in, in * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&d_cn, 2 * n * sizeof(double)));
     d_dc6i = d_cn + n;
-    CHECK_CUDA(cudaMalloc(&d_w, n * D3_WSTRIDE * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_w, static_cast<size_t>(n) * D3_WSTRIDE * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&d_vu, static_cast<size_t>(n) * tab.np1 * D3_VUSTRIDE * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&d_out, (3 * n + 8 * D3_SLOTS) * sizeof(double)));
     CHECK_CUDA(cudaMallocHost(&h_out, (3 * n + 8 * D3_SLOTS) * sizeof(double)));
@@ -1700,6 +1701,7 @@ void PairJetD3::gather_atoms() {
     MPI_Allgather(&nloc, 1, MPI_INT, counts.data(), 1, MPI_INT, world);
     displs[0] = 0;
     for (int r = 1; r <= np; r++) { displs[r] = displs[r - 1] + counts[r - 1]; }
+    if (displs[np] != n) { error->all(FLERR, "pair_style d3 on more than one rank: atoms were lost ({} of {} left)", displs[np], n); }   // the same on every rank
 
     // local staging: positions (atom->x is an array of rows), tag - 1 and type
     std::vector<double> xs(3 * nloc);
@@ -1712,7 +1714,7 @@ void PairJetD3::gather_atoms() {
         itype[i] = atom->type[i];
         badtag = badtag || islot[i] < 0 || islot[i] >= n;   // a removed atom leaves a tag hole
     }
-    if (badtag) { error->all(FLERR, "pair_style d3 on more than one rank needs consecutive atom tags"); }
+    if (badtag) { error->one(FLERR, "pair_style d3 on more than one rank needs consecutive atom tags"); }   // rank-local: error->all would wait for the other ranks
     for (int i = 0; i < nloc; i++) { locidx[islot[i]] = i; }
     std::vector<int> xcounts(np), xd(np + 1), td(np + 1);
     for (int r = 0; r < np; r++) { xcounts[r] = 3 * counts[r]; }

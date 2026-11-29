@@ -719,10 +719,10 @@ index f60fb75..86f2fe2 100644
          local_features = node_features
 diff --git a/sevenn/nn/jet_helper.py b/sevenn/nn/jet_helper.py
 new file mode 100644
-index 0000000..14abc74
+index 0000000..0ca007c
 --- /dev/null
 +++ b/sevenn/nn/jet_helper.py
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,699 @@
 +"""jet backend: one fused CUDA kernel per convolution layer (Bessel * cutoff
 ++ radial MLP + spherical harmonics + uvu tensor product + scatter).
 +
@@ -981,7 +981,11 @@ index 0000000..14abc74
 +
 +    def _load_from_state_dict(self, *args, **kwargs):
 +        super()._load_from_state_dict(*args, **kwargs)
-+        if not self.training:   # weights loaded after eval(): refresh the folded denominator
++        # weights loaded after eval(): refresh the folded denominator and drop the
++        # table of the old weights (rebuilt on the next eval-mode forward)
++        self.radial_tab = self.radial_tab[:0]
++        self.jet_w3 = self.jet_w3[:0]
++        if not self.training:
 +            self.denom = float(self.denominator.item())
 +
 +    def instantiate(self) -> None:
@@ -1144,12 +1148,20 @@ index 0000000..14abc74
 +            self.jet_dim_out = mod.irreps_out.dim
 +            self.jet_ready = True
 +
++    def _drop_jet_weight(self) -> None:
++        # derived from the weights: rebuilt on the next eval-mode forward
++        self.jet_ready = False
++        self.jet_w = self.jet_w[:0]
++        self.jet_b = self.jet_b[:0]
++
 +    def train(self, mode: bool = True):
-+        if mode:   # derived from the weights: rebuilt on the next eval-mode forward
-+            self.jet_ready = False
-+            self.jet_w = self.jet_w[:0]
-+            self.jet_b = self.jet_b[:0]
++        if mode:
++            self._drop_jet_weight()
 +        return super().train(mode)
++
++    def _load_from_state_dict(self, *args, **kwargs):
++        super()._load_from_state_dict(*args, **kwargs)
++        self._drop_jet_weight()
 +
 +
 +@compile_mode('script')
@@ -3340,7 +3352,7 @@ sevenn
 sec_new.patch
 sevenn
 diff --git a/sevenn/pair_e3gnn/pair_e3gnn.cpp b/sevenn/pair_e3gnn/pair_e3gnn.cpp
-index 587f427..33614b9 100644
+index 587f427..5fad5fa 100644
 --- a/sevenn/pair_e3gnn/pair_e3gnn.cpp
 +++ b/sevenn/pair_e3gnn/pair_e3gnn.cpp
 @@ -16,14 +16,27 @@
@@ -3380,10 +3392,14 @@ index 587f427..33614b9 100644
  
  #include "pair_e3gnn.h"
  
-@@ -60,18 +75,55 @@ PairE3GNN::PairE3GNN(LAMMPS *lmp) : Pair(lmp) {
+@@ -60,18 +75,59 @@ PairE3GNN::PairE3GNN(LAMMPS *lmp) : Pair(lmp) {
    if (lmp->logfile) {
      fprintf(lmp->logfile, "PairE3GNN using device : %s\n", device_name.c_str());
    }
++
++  if (!device.is_cuda()) // compute() uses CUDA streams and events on every path
++    error->all(FLERR, "pair_style e3gnn with the jet-mlips patch needs a CUDA device; "
++                      "for CPU runs undo the patch (python -m jet_mlip.patch_sevenn --reverse)");
 +
 +  // CUDA graph replay of the device part of compute(); SEVENN_CUDA_GRAPH=0 disables
 +  const char *graph_flag = std::getenv("SEVENN_CUDA_GRAPH");
@@ -3436,7 +3452,7 @@ index 587f427..33614b9 100644
    // compute
    /*
       This compute function is ispired/modified from stress branch of pair-nequip
-@@ -81,172 +133,479 @@ void PairE3GNN::compute(int eflag, int vflag) {
+@@ -81,172 +137,482 @@ void PairE3GNN::compute(int eflag, int vflag) {
      ev_setup(eflag, vflag);
    else
      evflag = vflag_fdotr = 0;
@@ -3471,6 +3487,10 @@ index 587f427..33614b9 100644
 +  // build_halo_nodes()), [0, ncenters) carry the edges (n_1); on one rank both are the local atoms
 +  int nlocal = nloc;
 +  int ncenters = nloc;
++  // tag_consecutive() is collective (MPI_Allreduce): every rank calls it, also an empty one
++  const bool tags_consecutive = atom->tag_consecutive();
++  if (halo && !tags_consecutive)
++    error->all(FLERR, "Pair style e3gnn on more than one MPI rank requires consecutive atom tags");
 +  if (nloc == 0) { d3_start(); return; } // an empty rank (MPI): no energy, no forces; a captured graph stays valid
  
    // tag ignore PBC
@@ -3495,7 +3515,6 @@ index 587f427..33614b9 100644
 +  // vector indexed by tag replaces the per-pair unordered_map lookup.
 +  // Fallback to the map when tags are not consecutive. -1: j is not a node
 +  // (a ghost beyond the halo, or, on one rank, the old 'not found').
-+  const bool tags_consecutive = atom->tag_consecutive();
 +  std::unordered_map<tagint, int> tag_map;
 +  if (halo) {
 +    // the row set (order, padding) is fixed until the next neighbor build; rebuilding it only
@@ -4047,7 +4066,7 @@ index 587f427..33614b9 100644
      virial[0] += virial_stress[0];
      virial[1] += virial_stress[1];
      virial[2] += virial_stress[2];
-@@ -255,9 +614,20 @@ void PairE3GNN::compute(int eflag, int vflag) {
+@@ -255,10 +621,23 @@ void PairE3GNN::compute(int eflag, int vflag) {
      virial[5] += virial_stress[4];
  
      if (vflag_atom) {
@@ -4065,12 +4084,14 @@ index 587f427..33614b9 100644
 +      auto per_atom_stress_cpu = per_atom_stress_tensor.to(torch::kCPU);
 +      auto per_atom_stress = per_atom_stress_cpu.accessor<float, 2>();
  
--      for (int gi = 0; gi < nlocal; gi++) {
-+      for (int gi = 0; gi < (halo ? nloc : nlocal); gi++) { // local atoms only
++      // halo: the ghost nodes' rows go to the ghost atoms, LAMMPS reverse-communicates them
+       for (int gi = 0; gi < nlocal; gi++) {
          const int i = graph_index_to_i[gi];
++        if (i < 0) continue; // halo padding row
          vatom[i][0] += -per_atom_stress[gi][0];
          vatom[i][1] += -per_atom_stress[gi][1];
-@@ -271,21 +641,153 @@ void PairE3GNN::compute(int eflag, int vflag) {
+         vatom[i][2] += -per_atom_stress[gi][2];
+@@ -271,21 +650,153 @@ void PairE3GNN::compute(int eflag, int vflag) {
  
    if (eflag_atom) {
      torch::Tensor atomic_energy_tensor =
@@ -4233,7 +4254,7 @@ index 587f427..33614b9 100644
  }
  
  // allocate arrays (called from coeff)
-@@ -295,6 +797,7 @@ void PairE3GNN::allocate() {
+@@ -295,6 +806,7 @@ void PairE3GNN::allocate() {
  
    memory->create(setflag, n + 1, n + 1, "pair:setflag");
    memory->create(cutsq, n + 1, n + 1, "pair:cutsq");
@@ -4241,7 +4262,7 @@ index 587f427..33614b9 100644
    memory->create(map, n + 1, "pair:map");
  }
  
-@@ -321,12 +824,14 @@ void PairE3GNN::coeff(int narg, char **arg) {
+@@ -321,12 +833,14 @@ void PairE3GNN::coeff(int narg, char **arg) {
    std::unordered_map<std::string, std::string> meta_dict = {
        {"chemical_symbols_to_index", ""},
        {"cutoff", ""},
@@ -4256,7 +4277,7 @@ index 587f427..33614b9 100644
        {"time", ""}};
  
    // model loading from input
-@@ -346,11 +851,34 @@ void PairE3GNN::coeff(int narg, char **arg) {
+@@ -346,11 +860,35 @@ void PairE3GNN::coeff(int narg, char **arg) {
  
    cutoff = std::stod(meta_dict["cutoff"]);
    cutoff_square = cutoff * cutoff;
@@ -4277,6 +4298,7 @@ index 587f427..33614b9 100644
 +
 +  // GPU edge build: the model must reuse the pair's CSR (jet_csr, sevenn deploy) and
 +  // libjet_mlip must provide the op (looked up, not linked: the pair builds without it)
++  jet_model = meta_dict["jet_csr"] == "yes";
 +  const char *edges_flag = std::getenv("SEVENN_GPU_EDGES");
 +  if (device.is_cuda() && meta_dict["jet_csr"] == "yes" && !(edges_flag && std::strcmp(edges_flag, "0") == 0)) {
 +    edge_build_op = c10::Dispatcher::singleton().findOp({"jet_mlip::edge_build", ""});
@@ -4291,7 +4313,7 @@ index 587f427..33614b9 100644
  
    if (meta_dict["model_type"].compare("E3_equivariant_model") != 0) {
      error->all(FLERR, "given model type is not E3_equivariant_model");
-@@ -374,8 +902,9 @@ void PairE3GNN::coeff(int narg, char **arg) {
+@@ -374,8 +912,9 @@ void PairE3GNN::coeff(int narg, char **arg) {
        if (chem_vec[j].compare(arg[i]) == 0) {
          map[i - 2] = j;
          found_flag = true;
@@ -4303,7 +4325,7 @@ index 587f427..33614b9 100644
          break;
        }
      }
-@@ -412,15 +941,66 @@ void PairE3GNN::coeff(int narg, char **arg) {
+@@ -412,15 +951,72 @@ void PairE3GNN::coeff(int narg, char **arg) {
  
  // init specific to this pair
  void PairE3GNN::init_style() {
@@ -4322,6 +4344,9 @@ index 587f427..33614b9 100644
 +      error->all(FLERR, "Pair style e3gnn on more than one MPI rank supports orthogonal boxes only");
 +    if (!atom->tag_consecutive())
 +      error->all(FLERR, "Pair style e3gnn on more than one MPI rank requires consecutive atom tags");
++    if (!jet_model) // the halo rows are sized for a model that prunes them layer by layer
++      error->all(FLERR, "Pair style e3gnn on more than one MPI rank needs a model deployed with jet "
++                        "(sevenn get_model --enable_jet); use e3gnn/parallel for other models");
 +    if (num_conv < 1)
 +      error->all(FLERR, "Pair style e3gnn on more than one MPI rank needs the num_conv metadata: "
 +                        "deploy the model with sevenn get_model");
@@ -4340,7 +4365,10 @@ index 587f427..33614b9 100644
 +  // full neighbor list (this is many-body potential); one rank with GPU edges builds its own candidate
 +  // list on the GPU (jet_mlip::cand_build) and requests none, so LAMMPS only reneighbors (ghosts, sort)
 +  const char *nlist_flag = std::getenv("SEVENN_GPU_NLIST");
-+  gpu_nlist = gpu_edges && !halo && cand_build_op.has_value() && !(nlist_flag && std::strcmp(nlist_flag, "0") == 0);
++  // neigh_modify exclude: only the LAMMPS list knows the exclusions
++  const bool exclusions = neighbor->nex_type || neighbor->nex_group || neighbor->nex_mol;
++  gpu_nlist = gpu_edges && !halo && !exclusions && cand_build_op.has_value() &&
++              !(nlist_flag && std::strcmp(nlist_flag, "0") == 0);
 +  if (gpu_nlist)
 +    utils::logmesg(lmp, "PairE3GNN: neighbor list built on the GPU (jet_mlip::cand_build)\n");
 +  else
@@ -4379,7 +4407,7 @@ index 587f427..33614b9 100644
 +  return cutoff;
 +}
 diff --git a/sevenn/pair_e3gnn/pair_e3gnn.h b/sevenn/pair_e3gnn/pair_e3gnn.h
-index 038d5ca..f5d813b 100644
+index 038d5ca..4c0b266 100644
 --- a/sevenn/pair_e3gnn/pair_e3gnn.h
 +++ b/sevenn/pair_e3gnn/pair_e3gnn.h
 @@ -13,6 +13,7 @@ See the README file in the top-level LAMMPS directory.
@@ -4407,13 +4435,14 @@ index 038d5ca..f5d813b 100644
  namespace LAMMPS_NS {
  class PairE3GNN : public Pair {
  private:
-@@ -33,12 +44,69 @@ private:
+@@ -33,12 +44,70 @@ private:
    int nelements;
    bool print_info = false;
  
 -  int nedges_bound = -1;
 +  // multi-rank halo mode (see init_style() and compute()): comm->nprocs > 1
 +  bool halo = false;
++  bool jet_model = false;            // model metadata jet_csr: deployed with jet (prunes the halo rows)
 +  int num_conv = 0;                  // model metadata: number of convolution layers L
 +  std::vector<int> node_to_i;        // graph row -> LAMMPS atom index (-1: padding row)
 +  std::vector<long> halo_pad;        // halo: padded row counts P_0 .. P_L (P_k = rows layer k fills)
@@ -4478,7 +4507,7 @@ index 038d5ca..f5d813b 100644
  
    void settings(int, char **);
    // read Atom type string from input script & related coeff
-@@ -47,6 +115,7 @@ public:
+@@ -47,6 +116,7 @@ public:
  
    void init_style();
    double init_one(int, int);

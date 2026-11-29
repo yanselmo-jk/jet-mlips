@@ -26,6 +26,9 @@ With `jet/e3gnn`, `pair_e3gnn` calls `jet/d3`'s `prelaunch()` so D3 runs on its 
 Large boxes list the near tiles (32x32 atom blocks within the cut-off) on the GPU each step instead of scanning every
 block pair, so the cost stays O(N) (0.81 us/atom from 343k atoms on H200); this adds one stream sync per step and up
 to 8 bytes of GPU memory per tile. Small boxes keep the block-pair scan.
+Offsets into the per-atom weight tables are 64-bit, so boxes past 2^31 / (16 (ntypes + 1)) atoms work (e.g. 1.4M atoms
+with 94 types). On several ranks it needs consecutive atom tags and stops if atoms were lost (`thermo_modify lost ignore`
+would leave stale positions). The source builds with C++14.
 
 ASE CUDA graph ([jet_mlip/ase_graph.py](../jet_mlip/ase_graph.py), every family): `AseGraph` reuses the ML-IAP wrapper's
 static buffers and capture / replay for ASE calls. The first call (and the first call with a new atom count) runs
@@ -45,6 +48,8 @@ Repo layout:
 ## SevenNet (`patches/sevenn-jet*.patch`, `jet_mlip/sevenn_mliap.py`)
 
 Fused JET convolution with a deploy-time radial table (or `--radial_table 0` for the exact radial MLP), self-connections and `IrrepsLinear` (including multi-fidelity modal bias tables) via `jet_mlip::species_linear`, gates via `jet_mlip::gate`. In LAMMPS, `jet/e3gnn` builds its candidate and edge lists and reduces forces/virial on the GPU (`cand_build`, `edge_build`, `force_reduce`); `jet_mlip.sevenn_mliap` runs SevenNet on the shared ML-IAP CUDA-graph wrapper. In ASE, `SevenNetCalculator(..., enable_jet=True)` builds its periodic neighbour list on the GPU (`jet_mlip.neighbors`) and replays steps from `AseGraph`.
+
+`jet/e3gnn` needs a CUDA device and stops with a message otherwise (undo the patch for CPU runs). Under `neigh_modify exclude` it uses the LAMMPS neighbour list, since only that list knows the exclusions. On several MPI ranks it needs a model deployed with JET; a rank without atoms still joins the collective tag check, and the per-atom virial includes the ghost atoms' rows. `load_state_dict()` in eval mode drops the folded JET weights, so the next forward rebuilds them.
 
 ## MACE (`jet_mace`)
 
@@ -96,6 +101,8 @@ onset `r_on` (SevenNet 7net-nano 2047: ~7 %; EquFlash 2041: JET fp32 forces matc
 
 ## Deploy options, debugging and A/B
 
+Deploying needs no visible GPU: `jet_mlip.ops.has_op()` checks the built library, so a CPU-only node bakes in the same JET ops.
+
 Deploy options (add them to `python -m jet_mlip.deploy <family> ...`):
 
 - `--radial_table N`: grid points (see above). SevenNet also supports `--radial_table 0` (exact radial MLP), with
@@ -136,14 +143,3 @@ Environment variables, set in front of `lmp` or Python (e.g. `JET_MACE_CUDA_GRAP
 The LAMMPS ML-IAP path has its own GPU tests: `jet_mlip/tests/test_mliap.py` (shared CUDA-graph wrapper: padding,
 ghost fold, capture / replay, capacity growth, element-swap rebuild), `jet_mlip/tests/test_sevenn_mliap.py`, and `test_mliap.py` in each
 family's test folder (graph vs eager, vs upstream, files deployed with v0.2.1).
-
-## Version history in detail
-
-| version | changes |
-|---|---|
-| v0.5.0 | skip connections (self-connection, per-element linears) as single CUDA ops (`species_linear`) and the layers around the convolution optimized (`gate`, folded MACE linear + `skip_tp`, EquFlash v1 block linears and gates in `ir_mul` via `linear_ir_mul`, -17 %); first-layer kernel, 2 blocks/SM for small radial-table kernels on large graphs, pair-factored fiber loop (7net-omni electrolyte 66.9 -> 62.0 ms/step, EquFlash v1 -10 %), small-kernel cleanup and op device guards; `jet/d3` about 2x faster, `jet/d3/kk`, and ASE `JetD3Calculator`; pair styles `jet/mliap`, `jet/e3gnn`, and ML-IAP pair-list element check (`fix atom/swap`); ASE neighbour list on the GPU and ASE CUDA-graph replay (`jet_mlip/ase_graph.py`) for every family; examples in `examples/` (notebooks); license CC BY-NC-SA 4.0 (LAMMPS-derived files GPL-2.0) |
-| v0.3.1 | shared ML-IAP wrapper: padded edges spread over the local rows (sorted last in the masked CSR), so scatters outside the JET convolution (upstream convolutions, MACE density, NequIP ZBL) no longer serialize on one row (Nequix `--no-jet` 348 atoms: 50.8 -> 32.9 ms/step); kernels as v0.3.0; one deploy command `python -m jet_mlip.deploy <family>` |
-| v0.3.0 | one LAMMPS ML-IAP CUDA-graph wrapper for every family (`jet_mlip/mliap.py`: ghost fold, padded edges masked out of the convolution, input preparation inside the graph, no energy sync when LAMMPS does not need the energy); SevenNet ML-IAP route `jet_mlip.sevenn_mliap` (`e3gnn` stays the default); EquFlash v1 on the CUDA graph; radial-table kernel: `1/h` as a hi/lo pair (removes a systematic table-index rounding bias); EquFlash table grid has a node at the XPLOR onset `r_on` (re-deploy EquFlash models); files deployed with v0.2.1 still load |
-| v0.2.1 | SevenNet deploy options on one axis: `--radial_table N` (`0` or `--no-radial_table` = exact MLP), `--exact_backward split` or `recompute` (exact only; replaces `--jet_memory`, `fastest` removed); `pair_e3gnn` frees the warm-up cache before the CUDA-graph capture (startup peak 7net-omni 6.1 -> 4.3 GB). Kernels as v0.2.0 |
-| v0.2.0 | own kernel library `jet_mlip` (fiber fold, register-model path groups for the radial-table kernels, lmax 4); SevenNet patch; Nequix and EquFlash v1/V2 (ASE + LAMMPS ML-IAP, multi-GPU); GPU D3 `jet/d3`; MIT license |
-| v0.1.0 | MACE and NequIP on the first JET kernel |

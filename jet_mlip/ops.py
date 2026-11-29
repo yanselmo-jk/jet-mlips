@@ -6,15 +6,16 @@ from typing import Dict, List, Optional
 
 import torch
 
-from . import is_available, reference
+from . import _C_PATH, is_available, reference
 from .tables import ConvConfig
 
 _KEY_TO_ID: Optional[Dict[str, int]] = None
 
 
 def has_op(name: str) -> bool:
-    """True if the CUDA op `jet_mlip::<name>` is registered in the built library."""
-    return is_available() and hasattr(torch.ops.jet_mlip, name)
+    """True if the CUDA op `jet_mlip::<name>` is registered in the built library. Does not need a visible GPU, so a
+    model converted or deployed on a CPU-only node bakes in the same jet ops; runtime callers also check x.is_cuda."""
+    return _C_PATH is not None and hasattr(torch.ops.jet_mlip, name)
 
 
 def config_id(cfg: ConvConfig) -> int:
