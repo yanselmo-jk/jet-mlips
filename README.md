@@ -16,7 +16,7 @@ JET-MLIPs now accelerates the whole model computation on the GPU: the convolutio
 
 LAMMPS on one H200 (143 GB), EC/EMC liquid (9,520-atom box replicated, NVT 300 K): simulation speed (top, ns/day at a 0.5 fs step) and peak GPU memory (bottom) against system size; x marks out of memory at the next size, | the LunaTP atom-count limit. JET-MLIPs against each family's official path (SevenNet: cuEquivariance and LunaTP; MACE: cuEquivariance; NequIP and Nequix: OpenEquivariance; EquFlash: GGNN, out of memory at 9,520 atoms); measured 2026-11-28/29.
 
-How it works: [docs/design.md](docs/design.md).
+How it works: [docs/design.md](docs/design.md). Version history: [docs/history.md](docs/history.md).
 
 ## 1. Prerequisites
 
@@ -250,27 +250,6 @@ Worth it from ~50k atoms per GPU (3 H200: 360k atoms 1.9-2.2x faster).
 ## Citation
 
 If you use JET-MLIPs, please cite: [arXiv:2611.31865](https://arxiv.org/abs/2611.31865)
-
-## Changes
-
-v0.5.3
-
-- Minor bug fixes (deploy without a visible GPU, several MPI ranks, D3 on very large boxes); details in [docs/history.md](docs/history.md).
-- README: scaling figure (EC/EMC liquid, one H200, all five families).
-
-v0.5.2
-
-- LAMMPS ML-IAP: pair arrays grow with headroom, so a liquid no longer pays a host reallocation on many steps (mean step up to 3.5x faster, NequIP-OAM-S on 257,040 atoms).
-- D3: B2-PLYP with BJ damping uses s6 = 0.64 (it used 1.0).
-
-v0.5.1
-
-- Skip connections (self-connection, per-element linears) as single CUDA ops.
-- The layers around the convolution optimized (including EquFlash v1 block linears and gates: about 17% faster).
-- Convolution: a dedicated first-layer kernel and a leaner radial-table backward.
-- D3: `jet/d3` about 2x faster (O(N) on large boxes, up to 3.8x at 4.3M atoms), `jet/d3/kk` on the device data under `-sf kk`, and `JetD3Calculator` for ASE.
-- LAMMPS: `pair_style jet/mliap` (= `mliap unified <file> 0`) and `jet/e3gnn` (= SevenNet's `e3gnn`).
-- ASE: the neighbour list is built on the GPU (SevenNet, MACE, NequIP, Nequix) and each step replays from a CUDA graph (MACE about 2.5x faster).
 
 ## Limits
 
